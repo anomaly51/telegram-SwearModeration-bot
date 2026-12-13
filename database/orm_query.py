@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -16,6 +17,8 @@ from database.models import (
     ReportChat,
     SwearLog,
 )
+from database.season import load_players
+from game import Player, rare_matches
 
 
 TZ_KYIV = ZoneInfo("Europe/Kyiv")
@@ -43,6 +46,36 @@ def get_previous_month(year: int, month: int) -> tuple[int, int]:
     return year, month - 1
 
 
+@dataclass(frozen=True)
+class MessageReceipt:
+    discoveries: tuple[str, ...]
+
+
+async def _claim_prizes(session, chat_id, user_id, username, day, words):
+    winners = rare_matches(chat_id, day.year, day.month, words) if words else ()
+    if not winners:
+        return ()
+    stmt = (
+        insert(MonthlyRareWordDiscovery)
+        .values(
+            [
+                dict(
+                    chat_id=chat_id,
+                    year=day.year,
+                    month=day.month,
+                    word=word,
+                    user_id=user_id,
+                    username=username,
+                )
+                for word in winners
+            ]
+        )
+        .on_conflict_do_nothing()
+        .returning(MonthlyRareWordDiscovery.word)
+    )
+    return tuple((await session.execute(stmt)).scalars())
+
+
 class BadWordsRepository:
     @classmethod
     async def record_message(
@@ -58,7 +91,8 @@ class BadWordsRepository:
         neutral_words,
         edited=False,
         update_id=0,
-    ) -> bool:
+        play=False,
+    ) -> MessageReceipt | None:
         """Atomically apply a new message or the delta of an edit; ignore replays."""
         message_date = timestamp.astimezone(TZ_KYIV).date()
         async with async_session_maker() as session:
@@ -70,12 +104,12 @@ class BadWordsRepository:
                 previous = await session.get(ProcessedMessage, (chat_id, message_id))
                 if previous is None and edited:
                     # Legacy messages have no baseline; recounting would inflate old totals.
-                    return False
+                    return None
                 if previous and (
                     version < previous.version
                     or (version == previous.version and update_id <= previous.update_id)
                 ):
-                    return False
+                    return None
                 old_swears = len(previous.swear_words) if previous else 0
                 old_neutral = len(previous.neutral_words) if previous else 0
                 if previous:
@@ -159,8 +193,13 @@ class BadWordsRepository:
                             neutral_words=neutral_words,
                         )
                     )
+                discoveries = ()
+                if play:
+                    discoveries = await _claim_prizes(
+                        session, chat_id, user_id, username, message_date, swear_words
+                    )
                 await session.commit()
-                return True
+                return MessageReceipt(discoveries)
             except Exception as e:
                 await session.rollback()
                 raise RepositoryError("Could not record message") from e
@@ -565,167 +604,58 @@ class BadWordsRepository:
                 raise RepositoryError("Database operation failed") from e
 
     @classmethod
-    async def get_user_month_profile(cls, chat_id, user_id, year: int, month: int):
+    async def season_players(cls, chat_id, year: int, month: int) -> list[Player]:
+        start, end = get_month_bounds(year, month)
         async with async_session_maker() as session:
             try:
-                month_start, next_month_start = get_month_bounds(year, month)
-                prev_year, prev_month = get_previous_month(year, month)
-                prev_start, prev_next_start = get_month_bounds(prev_year, prev_month)
-
-                current_stmt = select(
-                    func.coalesce(func.sum(BadWords.badwords_count), 0).label("swear_count"),
-                    func.coalesce(func.sum(BadWords.neutral_count), 0).label("neutral_count"),
-                    func.coalesce(func.max(BadWords.badwords_count), 0).label("daily_record"),
-                ).where(
-                    BadWords.chat_id == chat_id,
-                    BadWords.user_id == user_id,
-                    BadWords.date >= month_start,
-                    BadWords.date < next_month_start,
-                )
-                current = (await session.execute(current_stmt)).one()
-
-                previous_stmt = select(
-                    func.coalesce(func.sum(BadWords.badwords_count), 0).label("swear_count"),
-                ).where(
-                    BadWords.chat_id == chat_id,
-                    BadWords.user_id == user_id,
-                    BadWords.date >= prev_start,
-                    BadWords.date < prev_next_start,
-                )
-                previous = (await session.execute(previous_stmt)).one()
-
-                messages_stmt = select(
-                    func.coalesce(func.sum(DailyMessages.message_count), 0).label("message_count")
-                ).where(
-                    DailyMessages.chat_id == chat_id,
-                    DailyMessages.user_id == user_id,
-                    DailyMessages.date >= month_start,
-                    DailyMessages.date < next_month_start,
-                )
-                messages = (await session.execute(messages_stmt)).one()
-
-                month_start_dt = datetime.combine(month_start, time.min).replace(tzinfo=TZ_KYIV)
-                next_month_start_dt = datetime.combine(next_month_start, time.min).replace(
-                    tzinfo=TZ_KYIV
-                )
-                favorite_stmt = (
-                    select(SwearLog.word, func.count(SwearLog.id).label("word_count"))
-                    .where(
-                        SwearLog.chat_id == chat_id,
-                        SwearLog.user_id == user_id,
-                        SwearLog.category == "swear",
-                        SwearLog.timestamp >= month_start_dt,
-                        SwearLog.timestamp < next_month_start_dt,
-                    )
-                    .group_by(SwearLog.word)
-                    .order_by(func.count(SwearLog.id).desc(), SwearLog.word)
-                    .limit(1)
-                )
-                favorite = (await session.execute(favorite_stmt)).first()
-
-                unique_stmt = select(func.count(func.distinct(SwearLog.word))).where(
-                    SwearLog.chat_id == chat_id,
-                    SwearLog.user_id == user_id,
-                    SwearLog.category == "swear",
-                    SwearLog.timestamp >= month_start_dt,
-                    SwearLog.timestamp < next_month_start_dt,
-                )
-                unique_count = (await session.execute(unique_stmt)).scalar_one()
-
-                monthly_swears_stmt = (
-                    select(
-                        BadWords.user_id.label("user_id"),
-                        func.sum(BadWords.badwords_count).label("swear_count"),
-                    )
-                    .where(
-                        BadWords.chat_id == chat_id,
-                        BadWords.date >= month_start,
-                        BadWords.date < next_month_start,
-                    )
-                    .group_by(BadWords.user_id)
-                )
-                monthly_swears = {
-                    row.user_id: row.swear_count or 0
-                    for row in (await session.execute(monthly_swears_stmt)).all()
-                }
-
-                monthly_messages_stmt = (
-                    select(DailyMessages.user_id.label("user_id"))
-                    .where(
-                        DailyMessages.chat_id == chat_id,
-                        DailyMessages.date >= month_start,
-                        DailyMessages.date < next_month_start,
-                    )
-                    .group_by(DailyMessages.user_id)
-                )
-                active_user_ids = {
-                    row.user_id for row in (await session.execute(monthly_messages_stmt)).all()
-                }
-                active_user_ids.update(monthly_swears)
-                chat_swear_counts = [
-                    monthly_swears.get(active_user_id, 0) for active_user_id in active_user_ids
-                ]
-
-                return SimpleNamespace(
-                    swear_count=current.swear_count or 0,
-                    neutral_count=current.neutral_count or 0,
-                    daily_record=current.daily_record or 0,
-                    previous_swear_count=previous.swear_count or 0,
-                    message_count=messages.message_count or 0,
-                    favorite_word=favorite.word if favorite else None,
-                    favorite_count=favorite.word_count if favorite else 0,
-                    unique_swear_count=unique_count or 0,
-                    chat_swear_counts=chat_swear_counts,
+                return await load_players(
+                    session,
+                    chat_id,
+                    datetime.combine(start, time.min, TZ_KYIV),
+                    datetime.combine(end, time.min, TZ_KYIV),
                 )
             except Exception as e:
-                logger.error(f"❌ Ошибка получения матного профиля: {e}")
-                raise RepositoryError("Database operation failed") from e
+                raise RepositoryError("Could not load season") from e
 
     @classmethod
-    async def mark_rare_word_discovered(
-        cls,
-        chat_id,
-        year: int,
-        month: int,
-        word: str,
-        user_id,
-        username: str,
-    ) -> bool:
+    async def get_user_month_profile(cls, chat_id, user_id, year: int, month: int) -> Player:
+        players = await cls.season_players(chat_id, year, month)
+        profile = next((p for p in players if p.user_id == user_id), Player(user_id))
+        profile.chat_swear_counts = [p.swear_count for p in players]
+        if profile.rank is None:
+            profile.chat_swear_counts.append(0)
+        start, end = get_month_bounds(*get_previous_month(year, month))
         async with async_session_maker() as session:
             try:
-                lock_key = f"rare-word:{chat_id}:{year}:{month}"
-                await session.execute(
-                    text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
-                    {"lock_key": lock_key},
+                profile.previous_swear_count = (
+                    await session.scalar(
+                        select(func.sum(BadWords.badwords_count)).where(
+                            BadWords.chat_id == chat_id,
+                            BadWords.user_id == user_id,
+                            BadWords.date >= start,
+                            BadWords.date < end,
+                        )
+                    )
+                    or 0
                 )
+                return profile
+            except Exception as e:
+                raise RepositoryError("Could not load previous month") from e
 
-                stmt = select(MonthlyRareWordDiscovery).where(
-                    MonthlyRareWordDiscovery.chat_id == chat_id,
-                    MonthlyRareWordDiscovery.year == year,
-                    MonthlyRareWordDiscovery.month == month,
-                    MonthlyRareWordDiscovery.word == word,
-                )
-                existing = (await session.execute(stmt)).scalar_one_or_none()
-                if existing:
-                    return False
-
-                session.add(
-                    MonthlyRareWordDiscovery(
-                        chat_id=chat_id,
-                        year=year,
-                        month=month,
-                        word=word,
-                        user_id=user_id,
-                        username=username,
-                        discovered_at=datetime.now(TZ_KYIV),
+    @classmethod
+    async def discoveries(cls, chat_id, year: int, month: int):
+        async with async_session_maker() as session:
+            try:
+                rows = await session.scalars(
+                    select(MonthlyRareWordDiscovery).where(
+                        MonthlyRareWordDiscovery.chat_id == chat_id,
+                        MonthlyRareWordDiscovery.year == year,
+                        MonthlyRareWordDiscovery.month == month,
                     )
                 )
-                await session.commit()
-                return True
+                return {row.word: row for row in rows}
             except Exception as e:
-                await session.rollback()
-                logger.error(f"❌ Ошибка сохранения редкой находки: {e}")
-                raise RepositoryError("Database operation failed") from e
+                raise RepositoryError("Could not load discoveries") from e
 
     @classmethod
     async def get_recent_logs(cls, chat_id, user_id, limit=30):

@@ -22,7 +22,7 @@ addopts = "-ra -q --doctest-modules"
 pythonpath = ["."]
 [project]
 name = "badword-checker"
-version = "0.1.4"
+version = "0.2.0"
 description = "This bot can check your chat on swears!"
 authors = [
     {name = "Kostya",email = "fesenko.kostya576@gmail.com"}

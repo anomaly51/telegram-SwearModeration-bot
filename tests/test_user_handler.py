@@ -249,6 +249,71 @@ def test_dispatcher_handles_captions_edits_and_slashes(monkeypatch):
         record.assert_not_awaited()
         sent_method = bot.session.make_request.call_args.args[1]
         assert "Версия работающего бота" in sent_method.text
+        # Test the real aiogram routes and keyboard payloads without Telegram access.
+        from game import Player
+        from handlers.game_views import GamePage
+
+        monkeypatch.setattr(
+            h.BadWordsRepository,
+            "get_user_month_profile",
+            AsyncMock(return_value=Player(1, active_days=1)),
+        )
+        monkeypatch.setattr(h.BadWordsRepository, "discoveries", AsyncMock(return_value={}))
+        monkeypatch.setattr(h.BadWordsRepository, "season_players", AsyncMock(return_value=[]))
+
+        async def command(text):
+            await dp.feed_update(
+                bot,
+                Update.model_validate(
+                    {
+                        "update_id": 111,
+                        "message": {**base, "text": text},
+                    }
+                ),
+            )
+            return bot.session.make_request.call_args.args[1]
+
+        async def press(payload, user_id):
+            callback = {
+                "id": "key",
+                "from": {**base["from"], "id": user_id},
+                "chat_instance": "chat",
+                "data": payload,
+                "message": {**base, "text": "profile"},
+            }
+            bot.session.make_request.reset_mock()
+            await dp.feed_update(
+                bot,
+                Update.model_validate(
+                    {
+                        "update_id": 112,
+                        "callback_query": callback,
+                    }
+                ),
+            )
+            return [call.args[1] for call in bot.session.make_request.await_args_list]
+
+        preview = await command("/check_swears с.у.к.а fuck idiot")
+        assert "Маты (2)" in preview.text and "Мягкие (1)" in preview.text
+        assert "команд" in (await command("/check_swears")).text
+        assert "Слово за слово" in (await command("/start")).text
+        assert "Награды сезона" in (await command("/awards_swears")).text
+        assert "Коллекция чата" in (await command("/rare_swears")).text
+        assert "Лига чата" in (await command("/top_swears")).text
+        profile = await command("/profile_swears")
+        assert "5 XP" in profile.text
+        keys = profile.reply_markup.inline_keyboard
+        payload = keys[1][0].callback_data
+        assert GamePage.unpack(payload).tab == "rare"
+        denied = await press(payload, 2)
+        assert len(denied) == 1 and "чужая" in denied[0].text
+        allowed = await press(payload, 1)
+        assert len(allowed) == 2 and "0/8" in allowed[0].text
+        archive = await press(keys[-1][0].callback_data, 1)
+        assert "Этот месяц" in archive[0].reply_markup.inline_keyboard[-1][0].text
+        stale = await press(GamePage(owner=1, tab="rare", year=2001, month=4).pack(), 1)
+        assert len(stale) == 1 and "устарела" in stale[0].text
+        record.assert_not_awaited()
         await bot.session.close()
 
     asyncio.run(scenario())

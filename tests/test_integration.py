@@ -281,6 +281,8 @@ def test_week_and_month_use_correct_chat_and_date_boundaries(database):
         )
         assert "Всего матов: 2" in weekly
         assert "Всего матов за месяц: 5" in monthly
+        assert "Первое место в лиге · Test — 28 XP" in monthly
+        assert "Коллекция чата · 0/8" in monthly
 
     asyncio.run(scenario())
 
@@ -326,5 +328,112 @@ def test_only_one_process_can_own_bot_lock(database):
                 pass
         async with single_instance(engine, 123):
             pass
+
+    asyncio.run(scenario())
+
+
+def test_season_handles_clean_days_gaps_edits_and_boundaries(database):
+    async def scenario():
+        args = message_args()
+        for i, day in enumerate([1, 1, 1, 1, 1, 2, 3, 5], 1):
+            timestamp = args["timestamp"].replace(day=day)
+            await BadWordsRepository.record_message(
+                **{
+                    **args,
+                    "message_id": i,
+                    "timestamp": timestamp,
+                    "version": timestamp,
+                    "swear_words": ["fuck", "fuck", "сука"] if i == 6 else [],
+                }
+            )
+        await BadWordsRepository.record_message(**{**args, "chat_id": -2})
+        await BadWordsRepository.record_message(**{**args, "message_id": 20, "user_id": 2})
+        await BadWordsRepository.record_message(
+            **{
+                **args,
+                "message_id": 21,
+                "timestamp": args["timestamp"].replace(month=8),
+            }
+        )
+        profile = await BadWordsRepository.get_user_month_profile(-1, 1, 2026, 9)
+        assert profile.message_count == 8
+        assert profile.active_days == 4 and profile.best_streak == 3
+        assert profile.clean_days == 1 and profile.previous_swear_count == 1
+        assert profile.swear_count == profile.daily_record == 3
+        assert profile.favorite_word == "fuck" and profile.favorite_count == 2
+        assert profile.unique_swear_count == 2
+        assert profile.xp == 31 and profile.rank == 1
+        assert profile.chat_swear_counts == [3, 1]
+        await BadWordsRepository.record_message(
+            **{
+                **args,
+                "swear_words": [],
+                "neutral_words": ["дурак"],
+                "edited": True,
+                "version": args["version"] + timedelta(minutes=10),
+            }
+        )
+        profile = await BadWordsRepository.get_user_month_profile(-1, 1, 2026, 9)
+        assert profile.xp == 26 and profile.clean_days == 0
+        assert profile.neutral_count == 1 and profile.message_count == 8
+        assert await BadWordsRepository.season_players(-1, 2026, 10) == []
+
+    asyncio.run(scenario())
+
+
+def test_prizes_are_atomic_under_contention_and_survive_edits(database):
+    from game import season_words
+
+    async def scenario():
+        words = season_words(-1, 2026, 9)
+        args = {**message_args(), "play": True, "swear_words": list(words) * 2}
+        receipts = await asyncio.gather(
+            *(
+                BadWordsRepository.record_message(**{**args, "user_id": i, "message_id": i})
+                for i in range(1, 6)
+            )
+        )
+        assert sorted(len(receipt.discoveries) for receipt in receipts) == [0, 0, 0, 0, 8]
+        discoveries = await BadWordsRepository.discoveries(-1, 2026, 9)
+        assert set(discoveries) == set(words)
+        assert await BadWordsRepository.discoveries(-2, 2026, 9) == {}
+        assert await BadWordsRepository.discoveries(-1, 2026, 10) == {}
+        winner = discoveries[words[0]].user_id
+        original = {**args, "user_id": winner, "message_id": winner}
+        assert not await BadWordsRepository.record_message(**original)
+        await BadWordsRepository.record_message(
+            **{
+                **original,
+                "version": args["version"] + timedelta(seconds=1),
+                "edited": True,
+                "swear_words": [],
+            }
+        )
+        profile = await BadWordsRepository.get_user_month_profile(-1, winner, 2026, 9)
+        assert profile.swear_count == profile.unique_swear_count == 0
+        assert profile.rare_count == 8 and profile.xp == 165
+        assert profile.rank == 1
+
+    asyncio.run(scenario())
+
+
+def test_failed_prize_insert_rolls_back_message(database):
+    from game import season_words
+
+    async def scenario():
+        args = {**message_args(), "play": True, "swear_words": list(season_words(-1, 2026, 9))}
+        async with database() as session:
+            await session.execute(
+                text(
+                    "ALTER TABLE monthly_rare_word_discoveries "
+                    "ADD CONSTRAINT bad CHECK (chat_id > 0)"
+                )
+            )
+            await session.commit()
+        with pytest.raises(RepositoryError):
+            await BadWordsRepository.record_message(**args)
+        async with database() as session:
+            assert await session.scalar(select(func.count(DailyMessages.id))) == 0
+            assert await session.scalar(select(func.count(SwearLog.id))) == 0
 
     asyncio.run(scenario())

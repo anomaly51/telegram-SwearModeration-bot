@@ -6,6 +6,7 @@ from loguru import logger
 
 from database.orm_query import TZ_KYIV, BadWordsRepository, get_previous_month
 from database.report_query import ReportRepository
+from game import Player, season_words
 
 
 MEDALS = ("🥇", "🥈", "🥉")
@@ -153,6 +154,20 @@ def completed_periods(today: date) -> list[tuple[str, date, date]]:
     ]
 
 
+def season_summary(players: list[Player], total_prizes: int) -> str:
+    if not players:
+        return ""
+    winners = [p for p in players if p.rank == 1]
+    names = ", ".join(" ".join((p.username or "Игрок").split())[:40] for p in winners[:3])
+    if len(winners) > 3:
+        names += f" и ещё {len(winners) - 3}"
+    solved = sum(p.rare_count for p in players)
+    return (
+        f"\n\n⭐ Первое место в лиге · {names} — {players[0].xp} XP"
+        f"\n💎 Коллекция чата · {solved}/{total_prizes}"
+    )
+
+
 async def build_period_report(chat_id: int, kind: str, start: date, end: date) -> str:
     records = await BadWordsRepository.get_all_for_period(chat_id, start, end)
     if kind == "daily":
@@ -166,7 +181,11 @@ async def build_period_report(chat_id: int, kind: str, start: date, end: date) -
     prev_year, prev_month = get_previous_month(start.year, start.month)
     summary = await BadWordsRepository.get_chat_month_summary(chat_id, start.year, start.month)
     previous = await BadWordsRepository.get_chat_month_summary(chat_id, prev_year, prev_month)
-    return format_monthly_report(records, start.year, start.month, summary, previous)
+    report = format_monthly_report(records, start.year, start.month, summary, previous)
+    if chat_id < 0:
+        players = await BadWordsRepository.season_players(chat_id, start.year, start.month)
+        report += season_summary(players, len(season_words(chat_id, start.year, start.month)))
+    return report
 
 
 async def deliver_report(bot, delivery) -> None:

@@ -165,3 +165,14 @@ def test_long_telegram_message_is_split_without_data_loss():
 
     assert "".join(chunks) == text
     assert all(0 < len(chunk.encode("utf-16-le")) // 2 <= 4096 for chunk in chunks)
+
+
+def test_season_summary_honors_ties_and_bounds_output():
+    from game import Player, rank_players
+    from scheduler import season_summary
+
+    players = rank_players([Player(i, f"User {i}", active_days=5, rare_count=1) for i in range(6)])
+    result = season_summary(players, 8)
+    assert "User 0, User 1, User 2 и ещё 3 — 45 XP" in result
+    assert "Коллекция чата · 6/8" in result
+    assert season_summary([], 8) == ""
